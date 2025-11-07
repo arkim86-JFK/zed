@@ -11,7 +11,8 @@ use gpui::{
 };
 use util::ResultExt;
 use workspace::ui::{
-    ActiveTheme, Button, ButtonCommon, ButtonStyle, Clickable, WithScrollbar, h_flex, v_flex,
+    ActiveTheme, Button, ButtonCommon, ButtonStyle, Checkbox, Clickable, ToggleState,
+    WithScrollbar, h_flex, v_flex,
 };
 use zed_actions::OpenPerformanceProfiler;
 
@@ -81,6 +82,7 @@ struct TimingBar {
 
 pub struct ProfilerWindow {
     data: DataMode,
+    include_self_timings: ToggleState,
     autoscroll: bool,
     scroll_handle: ScrollHandle,
     _refresh: Option<Task<()>>,
@@ -90,6 +92,7 @@ impl ProfilerWindow {
     pub fn new(cx: &mut App) -> Entity<Self> {
         let entity = cx.new(|cx| ProfilerWindow {
             data: DataMode::Realtime(None),
+            include_self_timings: ToggleState::Unselected,
             autoscroll: true,
             scroll_handle: ScrollHandle::new(),
             _refresh: Some(Self::begin_listen(cx)),
@@ -153,7 +156,7 @@ impl ProfilerWindow {
         let start = (item.start.duration_since(value_range.start).as_secs_f32() * 1000f32) / remap;
         let end = (item.end.duration_since(value_range.start).as_secs_f32() * 1000f32) / remap;
 
-        let bar_width = end - start;
+        let bar_width = end - start.abs();
 
         let location = item
             .location
@@ -195,7 +198,7 @@ impl ProfilerWindow {
                             .h_full()
                             .rounded_sm()
                             .bg(item.color)
-                            .left(relative(start))
+                            .left(relative(start.max(0f32)))
                             .w(relative(bar_width)),
                     ),
             )
@@ -223,28 +226,41 @@ impl Render for ProfilerWindow {
             .bg(cx.theme().colors().surface_background)
             .text_color(cx.theme().colors().text)
             .child(
-                Button::new(
-                    "switch-mode",
-                    match self.data {
-                        DataMode::Snapshot { .. } => "Resume",
-                        DataMode::Realtime(_) => "Pause",
-                    },
-                )
-                .style(ButtonStyle::Filled)
-                .on_click(cx.listener(|this, _, _window, cx| {
-                    match &this.data {
-                        DataMode::Realtime(Some(data)) => {
-                            this._refresh = None;
-                            this.data = DataMode::Snapshot(data.clone());
-                        }
-                        DataMode::Snapshot { .. } => {
-                            this._refresh = Some(Self::begin_listen(cx));
-                            this.data = DataMode::Realtime(None);
-                        }
-                        _ => {}
-                    };
-                    cx.notify();
-                })),
+                h_flex()
+                    .w_full()
+                    .justify_between()
+                    .child(
+                        Button::new(
+                            "switch-mode",
+                            match self.data {
+                                DataMode::Snapshot { .. } => "Resume",
+                                DataMode::Realtime(_) => "Pause",
+                            },
+                        )
+                        .style(ButtonStyle::Filled)
+                        .on_click(cx.listener(|this, _, _window, cx| {
+                            match &this.data {
+                                DataMode::Realtime(Some(data)) => {
+                                    this._refresh = None;
+                                    this.data = DataMode::Snapshot(data.clone());
+                                }
+                                DataMode::Snapshot { .. } => {
+                                    this._refresh = Some(Self::begin_listen(cx));
+                                    this.data = DataMode::Realtime(None);
+                                }
+                                _ => {}
+                            };
+                            cx.notify();
+                        })),
+                    )
+                    .child(
+                        Checkbox::new("include-self", self.include_self_timings)
+                            .label("Include profiler timings")
+                            .on_click(cx.listener(|this, checked, _window, cx| {
+                                this.include_self_timings = *checked;
+                                cx.notify();
+                            })),
+                    ),
             )
             .when_some(self.get_timings(), |div, e| {
                 if e.len() == 0 {
@@ -271,10 +287,18 @@ impl Render for ProfilerWindow {
                                 .filter(|timing| {
                                     timing.end.duration_since(timing.start).as_millis() >= 1
                                 })
+                                .filter(|timing| {
+                                    if self.include_self_timings.selected() {
+                                        true
+                                    } else {
+                                        !timing.location.file().ends_with("miniprofiler_ui.rs")
+                                    }
+                                })
                                 .enumerate()
                                 .map(|(i, timing)| {
                                     self.render_timing(
-                                        min..max,
+                                        max.checked_sub(Duration::from_secs(10)).unwrap_or(min)
+                                            ..max,
                                         TimingBar {
                                             location: timing.location,
                                             start: timing.start,
