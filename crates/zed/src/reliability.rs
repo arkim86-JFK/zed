@@ -3,17 +3,37 @@ use client::{TelemetrySettings, telemetry::MINIDUMP_ENDPOINT};
 use futures::AsyncReadExt;
 use gpui::{App, AppContext as _};
 use http_client::{self, HttpClient, HttpClientWithUrl};
+use log::info;
 use project::Project;
 use proto::{CrashReport, GetCrashFilesResponse};
 use reqwest::multipart::{Form, Part};
 use settings::Settings;
 use smol::stream::StreamExt;
-use std::{ffi::OsStr, fs, sync::Arc};
+use std::{ffi::OsStr, fs, sync::Arc, time::Duration};
 use util::ResultExt;
 
 pub fn init(http_client: Arc<HttpClientWithUrl>, installation_id: Option<String>, cx: &mut App) {
-    #[cfg(target_os = "macos")]
-    monitor_main_thread_hangs(http_client.clone(), installation_id.clone(), cx);
+    let main_thread = std::thread::current().id();
+
+    let background_executor = cx.background_executor().clone();
+    monitor_hangs(cx, move || {
+        info!("hang detected!");
+        let thread_timings = background_executor.dispatcher.get_all_timings();
+
+        let main_thread_timings = thread_timings
+            .into_iter()
+            .find(|timings| timings.thread_id == main_thread);
+
+        let Some(timings) = main_thread_timings else {
+            info!("no main thread timings?");
+            return;
+        };
+
+        info!("got {} main thread timings", timings.timings.len());
+    });
+
+    // #[cfg(target_os = "macos")]
+    // monitor_main_thread_hangs(http_client.clone(), installation_id.clone(), cx);
 
     if client::TelemetrySettings::get_global(cx).diagnostics {
         let client = http_client.clone();
@@ -270,6 +290,41 @@ pub fn monitor_main_thread_hangs(
             }
         })
         .detach()
+}
+
+fn monitor_hangs<F: FnMut() + Send + 'static>(cx: &App, mut hang_detected: F) {
+    let foreground_executor = cx.foreground_executor();
+    let background_executor = cx.background_executor();
+
+    // 3 seconds hang
+    let (mut tx, mut rx) = futures::channel::mpsc::channel(3);
+    foreground_executor
+        .spawn(async move { while (rx.next().await).is_some() {} })
+        .detach();
+
+    background_executor
+        .spawn({
+            let background_executor = background_executor.clone();
+            async move {
+                let mut hanging = false;
+                loop {
+                    background_executor.timer(Duration::from_secs(1)).await;
+                    match tx.try_send(()) {
+                        Ok(_) => {
+                            hanging = false;
+                            continue;
+                        }
+                        Err(e) => {
+                            if e.into_send_error().is_full() && !hanging {
+                                hanging = true;
+                                hang_detected();
+                            }
+                        }
+                    }
+                }
+            }
+        })
+        .detach();
 }
 
 pub async fn upload_previous_minidumps(

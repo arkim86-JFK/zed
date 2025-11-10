@@ -2,7 +2,10 @@
 #![allow(non_camel_case_types)]
 #![allow(non_snake_case)]
 
-use crate::{PlatformDispatcher, RunnableMeta, RunnableVariant, TaskLabel, TaskTiming};
+use crate::{
+    GLOBAL_THREAD_TIMINGS, PlatformDispatcher, RunnableMeta, RunnableVariant, THREAD_TIMINGS,
+    TaskLabel, TaskTiming, ThreadTaskTimings,
+};
 
 use async_task::Runnable;
 use objc::{
@@ -11,7 +14,6 @@ use objc::{
     sel, sel_impl,
 };
 use std::{
-    cell::RefCell,
     ffi::c_void,
     ptr::{NonNull, addr_of},
     time::{Duration, Instant},
@@ -30,13 +32,16 @@ pub(crate) fn dispatch_get_main_queue() -> dispatch_queue_t {
 
 pub(crate) struct MacDispatcher;
 
-thread_local! {
-    static THREAD_TIMINGS: RefCell<Box<crate::platform::TaskTimings>> = RefCell::new(crate::platform::TaskTimings::boxed());
-}
-
 impl PlatformDispatcher for MacDispatcher {
+    fn get_all_timings(&self) -> Vec<ThreadTaskTimings> {
+        let global_timings = GLOBAL_THREAD_TIMINGS.lock();
+        ThreadTaskTimings::convert(&global_timings)
+    }
+
     fn get_current_thread_timings(&self) -> Vec<TaskTiming> {
-        THREAD_TIMINGS.with_borrow(|timings| {
+        THREAD_TIMINGS.with(|timings| {
+            let timings = &timings.lock().timings;
+
             let mut vec = Vec::with_capacity(timings.len());
 
             let (s1, s2) = timings.as_slices();
@@ -114,24 +119,32 @@ extern "C" fn trampoline(runnable: *mut c_void) {
     let location = task.metadata().location;
 
     let start = Instant::now();
-    task.run();
-    let end = Instant::now();
-
     let timing = TaskTiming {
         location,
         start,
-        end,
+        end: start,
     };
 
-    THREAD_TIMINGS.with_borrow_mut(|timings| {
+    THREAD_TIMINGS.with(|timings| {
+        let timings = &mut timings.lock().timings;
         if let Some(last_timing) = timings.iter_mut().rev().next() {
             if last_timing.location == timing.location {
-                last_timing.end = timing.end;
                 return;
             }
         }
 
         timings.push_back(timing);
+    });
+
+    task.run();
+    let end = Instant::now();
+
+    THREAD_TIMINGS.with(|timings| {
+        let timings = &mut timings.lock().timings;
+        let Some(last_timing) = timings.iter_mut().rev().next() else {
+            return;
+        };
+        last_timing.end = end;
     });
 }
 
@@ -150,7 +163,8 @@ extern "C" fn trampoline_compat(runnable: *mut c_void) {
         end,
     };
 
-    THREAD_TIMINGS.with_borrow_mut(|timings| {
+    THREAD_TIMINGS.with(|timings| {
+        let timings = &mut timings.lock().timings;
         timings.push_back(timing);
     });
 }
