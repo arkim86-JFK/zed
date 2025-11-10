@@ -1,11 +1,13 @@
-use crate::{PlatformDispatcher, RunnableVariant, TaskLabel, TaskTiming};
+use crate::{
+    GLOBAL_THREAD_TIMINGS, PlatformDispatcher, RunnableVariant, THREAD_TIMINGS, TaskLabel,
+    TaskTiming, ThreadTaskTimings,
+};
 use calloop::{
     EventLoop,
     channel::{self, Sender},
     timer::TimeoutAction,
 };
 use std::{
-    cell::RefCell,
     thread,
     time::{Duration, Instant},
 };
@@ -22,10 +24,6 @@ pub(crate) struct LinuxDispatcher {
     background_sender: flume::Sender<RunnableVariant>,
     _background_threads: Vec<thread::JoinHandle<()>>,
     main_thread_id: thread::ThreadId,
-}
-
-thread_local! {
-  static THREAD_TIMINGS: RefCell<Box<crate::platform::TaskTimings>> = RefCell::new(crate::platform::TaskTimings::boxed());
 }
 
 impl LinuxDispatcher {
@@ -94,24 +92,35 @@ impl LinuxDispatcher {
                                     move |_, _, _| {
                                         if let Some(runnable) = runnable.take() {
                                             let start = Instant::now();
-                                            let location = match runnable {
+                                            let mut timing = match runnable {
                                                 RunnableVariant::Meta(runnable) => {
                                                     let location = runnable.metadata().location;
+                                                    let timing = TaskTiming {
+                                                        location,
+                                                        start,
+                                                        end: start,
+                                                    };
+                                                    Self::add_task_timing(timing);
+
                                                     runnable.run();
-                                                    location
+                                                    timing
                                                 }
                                                 RunnableVariant::Compat(runnable) => {
+                                                    let timing = TaskTiming {
+                                                        location: core::panic::Location::caller(),
+                                                        start,
+                                                        end: start,
+                                                    };
+                                                    Self::add_task_timing(timing);
+
                                                     runnable.run();
-                                                    core::panic::Location::caller()
+                                                    timing
                                                 }
                                             };
                                             let end = Instant::now();
 
-                                            Self::add_task_timing(TaskTiming {
-                                                location,
-                                                start,
-                                                end,
-                                            });
+                                            timing.end = end;
+                                            Self::add_task_timing(timing);
                                         }
                                         TimeoutAction::Drop
                                     },
@@ -137,7 +146,10 @@ impl LinuxDispatcher {
     }
 
     pub(crate) fn add_task_timing(timing: TaskTiming) {
-        THREAD_TIMINGS.with_borrow_mut(|timings| {
+        THREAD_TIMINGS.with(|timings| {
+            let mut timings = timings.lock();
+            let timings = &mut timings.timings;
+
             if let Some(last_timing) = timings.iter_mut().rev().next() {
                 if last_timing.location == timing.location {
                     last_timing.end = timing.end;
@@ -151,8 +163,16 @@ impl LinuxDispatcher {
 }
 
 impl PlatformDispatcher for LinuxDispatcher {
+    fn get_all_timings(&self) -> Vec<crate::ThreadTaskTimings> {
+        let global_timings = GLOBAL_THREAD_TIMINGS.lock();
+        ThreadTaskTimings::convert(&global_timings)
+    }
+
     fn get_current_thread_timings(&self) -> Vec<crate::TaskTiming> {
-        THREAD_TIMINGS.with_borrow(|timings| {
+        THREAD_TIMINGS.with(|timings| {
+            let timings = timings.lock();
+            let timings = &timings.timings;
+
             let mut vec = Vec::with_capacity(timings.len());
 
             let (s1, s2) = timings.as_slices();

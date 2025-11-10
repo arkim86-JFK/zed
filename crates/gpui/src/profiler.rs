@@ -4,7 +4,7 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
 #[doc(hidden)]
-#[derive(Debug, Clone)]
+#[derive(Debug, Copy, Clone)]
 pub struct TaskTiming {
     pub location: &'static core::panic::Location<'static>,
     pub start: Instant,
