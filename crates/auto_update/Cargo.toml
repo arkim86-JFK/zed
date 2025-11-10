@@ -33,4 +33,5 @@ workspace.workspace = true
 which.workspace = true
 
 [dev-dependencies]
+clock= { workspace = true, "features" = ["test-support"] }
 gpui = { workspace = true, "features" = ["test-support"] }
