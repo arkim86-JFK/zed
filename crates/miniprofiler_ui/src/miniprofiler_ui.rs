@@ -1,25 +1,33 @@
 use std::{
     ops::Range,
+    path::PathBuf,
     time::{Duration, Instant},
 };
 
 use gpui::{
-    AnyWindowHandle, App, AppContext, Context, Entity, Hsla, InteractiveElement, IntoElement,
-    ParentElement, Render, ScrollHandle, StatefulInteractiveElement, Styled, Task, TaskTiming,
-    TitlebarOptions, WindowBounds, WindowOptions, div, prelude::FluentBuilder, px, relative, rgb,
-    size,
+    App, AppContext, Context, Entity, Hsla, InteractiveElement, IntoElement, ParentElement, Render,
+    ScrollHandle, SerializedTaskTiming, StatefulInteractiveElement, Styled, Task, TaskTiming,
+    TitlebarOptions, WindowBounds, WindowHandle, WindowOptions, div, prelude::FluentBuilder, px,
+    relative, size,
 };
 use util::ResultExt;
-use workspace::ui::{
-    ActiveTheme, Button, ButtonCommon, ButtonStyle, Checkbox, Clickable, ToggleState,
-    WithScrollbar, h_flex, v_flex,
+use workspace::{
+    Workspace,
+    ui::{
+        ActiveTheme, Button, ButtonCommon, ButtonStyle, Checkbox, Clickable, ToggleState,
+        WithScrollbar, h_flex, v_flex,
+    },
 };
 use zed_actions::OpenPerformanceProfiler;
 
 pub fn init(cx: &mut App) {
     cx.observe_new(|workspace: &mut workspace::Workspace, _, _| {
         workspace.register_action(|workspace, _: &OpenPerformanceProfiler, window, cx| {
-            open_performance_profiler(workspace, window.window_handle(), cx);
+            let window_handle = window
+                .window_handle()
+                .downcast::<Workspace>()
+                .expect("Workspaces are root Windows");
+            open_performance_profiler(workspace, window_handle, cx);
         });
     })
     .detach();
@@ -27,7 +35,7 @@ pub fn init(cx: &mut App) {
 
 fn open_performance_profiler(
     _workspace: &mut workspace::Workspace,
-    _window: AnyWindowHandle,
+    workspace_handle: WindowHandle<Workspace>,
     cx: &mut App,
 ) {
     let existing_window = cx
@@ -37,7 +45,8 @@ fn open_performance_profiler(
 
     if let Some(existing_window) = existing_window {
         existing_window
-            .update(cx, |_profiler_window, window, _cx| {
+            .update(cx, |profiler_window, window, _cx| {
+                profiler_window.workspace = Some(workspace_handle);
                 window.activate_window();
             })
             .log_err();
@@ -63,7 +72,7 @@ fn open_performance_profiler(
             window_bounds: Some(WindowBounds::centered(default_bounds, cx)),
             ..Default::default()
         },
-        |_window, cx| ProfilerWindow::new(cx),
+        |_window, cx| ProfilerWindow::new(Some(workspace_handle), cx),
     )
     .log_err();
 }
@@ -85,16 +94,18 @@ pub struct ProfilerWindow {
     include_self_timings: ToggleState,
     autoscroll: bool,
     scroll_handle: ScrollHandle,
+    workspace: Option<WindowHandle<Workspace>>,
     _refresh: Option<Task<()>>,
 }
 
 impl ProfilerWindow {
-    pub fn new(cx: &mut App) -> Entity<Self> {
+    pub fn new(workspace_handle: Option<WindowHandle<Workspace>>, cx: &mut App) -> Entity<Self> {
         let entity = cx.new(|cx| ProfilerWindow {
             data: DataMode::Realtime(None),
             include_self_timings: ToggleState::Unselected,
             autoscroll: true,
             scroll_handle: ScrollHandle::new(),
+            workspace: workspace_handle,
             _refresh: Some(Self::begin_listen(cx)),
         });
 
@@ -230,28 +241,81 @@ impl Render for ProfilerWindow {
                     .w_full()
                     .justify_between()
                     .child(
-                        Button::new(
-                            "switch-mode",
-                            match self.data {
-                                DataMode::Snapshot { .. } => "Resume",
-                                DataMode::Realtime(_) => "Pause",
-                            },
-                        )
-                        .style(ButtonStyle::Filled)
-                        .on_click(cx.listener(|this, _, _window, cx| {
-                            match &this.data {
-                                DataMode::Realtime(Some(data)) => {
-                                    this._refresh = None;
-                                    this.data = DataMode::Snapshot(data.clone());
-                                }
-                                DataMode::Snapshot { .. } => {
-                                    this._refresh = Some(Self::begin_listen(cx));
-                                    this.data = DataMode::Realtime(None);
-                                }
-                                _ => {}
-                            };
-                            cx.notify();
-                        })),
+                        h_flex()
+                            .gap_2()
+                            .child(
+                                Button::new(
+                                    "switch-mode",
+                                    match self.data {
+                                        DataMode::Snapshot { .. } => "Resume",
+                                        DataMode::Realtime(_) => "Pause",
+                                    },
+                                )
+                                .style(ButtonStyle::Filled)
+                                .on_click(cx.listener(
+                                    |this, _, _window, cx| {
+                                        match &this.data {
+                                            DataMode::Realtime(Some(data)) => {
+                                                this._refresh = None;
+                                                this.data = DataMode::Snapshot(data.clone());
+                                            }
+                                            DataMode::Snapshot { .. } => {
+                                                this._refresh = Some(Self::begin_listen(cx));
+                                                this.data = DataMode::Realtime(None);
+                                            }
+                                            _ => {}
+                                        };
+                                        cx.notify();
+                                    },
+                                )),
+                            )
+                            .child(
+                                Button::new("export-data", "Save")
+                                    .style(ButtonStyle::Filled)
+                                    .on_click(cx.listener(|this, _, _window, cx| {
+                                        let Some(workspace) = this.workspace else {
+                                            return;
+                                        };
+
+                                        let Some(data) = this.get_timings() else {
+                                            return;
+                                        };
+                                        let timings = SerializedTaskTiming::convert(&data);
+
+                                        let active_path = workspace
+                                            .read_with(cx, |workspace, cx| {
+                                                workspace.most_recent_active_path(cx)
+                                            })
+                                            .log_err()
+                                            .flatten()
+                                            .and_then(|p| p.parent().map(|p| p.to_owned()))
+                                            .unwrap_or_else(|| PathBuf::default());
+
+                                        let path = cx.prompt_for_new_path(
+                                            &active_path,
+                                            Some("performance_profile.miniprof"),
+                                        );
+
+                                        cx.background_spawn(async move {
+                                            let path = path.await;
+                                            let path =
+                                                path.log_err().and_then(|p| p.log_err()).flatten();
+
+                                            let Some(path) = path else {
+                                                return;
+                                            };
+
+                                            let Some(timings) =
+                                                serde_json::to_string(&timings).log_err()
+                                            else {
+                                                return;
+                                            };
+
+                                            smol::fs::write(path, &timings).await.log_err();
+                                        })
+                                        .detach();
+                                    })),
+                            ),
                     )
                     .child(
                         Checkbox::new("include-self", self.include_self_timings)

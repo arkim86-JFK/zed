@@ -12,7 +12,7 @@ mod session;
 use std::{sync::Arc, time::Duration};
 
 use async_dispatcher::{Dispatcher, Runnable, set_dispatcher};
-use gpui::{App, BackgroundExecutor, PlatformDispatcher, RunnableMeta, RunnableVariant};
+use gpui::{App, PlatformDispatcher, RunnableVariant};
 use project::Fs;
 pub use runtimelib::ExecutionState;
 use settings::Settings as _;

@@ -136,6 +136,7 @@ lyon = "1.0"
 libc.workspace = true
 pin-project = "1.1.10"
 circular-buffer.workspace = true
+chrono.workspace = true
 
 [target.'cfg(target_os = "macos")'.dependencies]
 block = "0.1"
